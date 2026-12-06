@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'switch/deko3d_test/**'
+      - 'switch/deko3d_shaders/spirv_cross_dksh/**'
       - '.github/workflows/deko3d-test.yml'
 
 jobs:
@@ -16,21 +17,47 @@ jobs:
       - name: Instalar dependencias
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          # Solo hace falta dxc, que viene dentro de rt64
+          # dxc y spirv-cross vienen dentro de rt64
           git submodule update --init lib/rt64
-          git -C lib/rt64 submodule update --init src/contrib/dxc
+          git -C lib/rt64 submodule update --init src/contrib/dxc src/contrib/spirv-cross
+          echo "SPIRV_CROSS_COMMIT=$(git -C lib/rt64 rev-parse HEAD:src/contrib/spirv-cross)" >> "$GITHUB_ENV"
           apt-get update
-          apt-get install -y spirv-cross
+          apt-get install -y build-essential cmake
           # deko3d y uam ya vienen en la imagen (pkg.devkitpro.org bloquea a GitHub Actions)
           ls -l "$DEVKITPRO/libnx/lib" | grep -i deko3d || ls -l "$DEVKITPRO"/portlibs/switch/lib | grep -i deko3d
           ls -l "$DEVKITPRO/tools/bin/uam"
 
-      - name: Compilar shaders (HLSL -> SPIR-V -> GLSL -> DKSH)
+      # spirv_cross_dksh se compila contra el spirv-cross fijado por RT64 (misma cache que deko3d-shaders.yml)
+      - name: Restaurar spirv_cross_dksh desde cache
+        id: cache-dksh
+        uses: actions/cache/restore@v4
+        with:
+          path: dksh-tool-bin
+          key: dksh-tool-${{ env.SPIRV_CROSS_COMMIT }}-${{ hashFiles('switch/deko3d_shaders/spirv_cross_dksh/**') }}
+
+      - name: Compilar spirv_cross_dksh
+        if: steps.cache-dksh.outputs.cache-hit != 'true'
+        run: |
+          cmake -S switch/deko3d_shaders/spirv_cross_dksh -B /tmp/dksh-tool -DCMAKE_BUILD_TYPE=Release \
+            -DSPIRV_CROSS_DIR="$GITHUB_WORKSPACE/lib/rt64/src/contrib/spirv-cross"
+          cmake --build /tmp/dksh-tool -j"$(nproc)"
+          mkdir -p dksh-tool-bin
+          cp /tmp/dksh-tool/spirv_cross_dksh dksh-tool-bin/
+
+      - name: Guardar spirv_cross_dksh en cache
+        if: steps.cache-dksh.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dksh-tool-bin
+          key: dksh-tool-${{ env.SPIRV_CROSS_COMMIT }}-${{ hashFiles('switch/deko3d_shaders/spirv_cross_dksh/**') }}
+
+      - name: Compilar shaders (HLSL -> SPIR-V -> spirv_cross_dksh -> GLSL -> DKSH)
         run: |
           DXC_DIR="$GITHUB_WORKSPACE/lib/rt64/src/contrib/dxc"
           export LD_LIBRARY_PATH="$DXC_DIR/lib/x64"
           export DXC="$DXC_DIR/bin/x64/dxc-linux"
           export UAM="$DEVKITPRO/tools/bin/uam"
+          export DKSH_TOOL="$GITHUB_WORKSPACE/dksh-tool-bin/spirv_cross_dksh"
           chmod +x "$DXC"
           sh switch/deko3d_test/build_shaders.sh
 
@@ -44,3 +71,4 @@ jobs:
           path: |
             switch/deko3d_test/deko3d_test.nro
             switch/deko3d_test/build/shaders/*.glsl
+            switch/deko3d_test/romfs/shaders/*.map
